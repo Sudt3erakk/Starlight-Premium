@@ -1,0 +1,15 @@
+{
+  "name": "starlight-auth-server",
+  "version": "1.0.0",
+  "description": "Discord OAuth2 and server-verified role check backend for STARLIGHT",
+  "main": "index.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}
