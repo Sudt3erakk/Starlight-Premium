@@ -17,6 +17,28 @@ const REQUIRED_ROLE_IDS = (process.env.REQUIRED_ROLE_IDS || '')
 
 const STATE_TTL_MS = 5 * 60 * 1000;
 const SESSION_TTL_MS = 30 * 60 * 1000;
+const auditSessions = new Map();
+
+function hashHwid(hwid) {
+  return crypto.createHash('sha256').update(String(hwid)).digest('hex').slice(0, 16);
+}
+
+function logAuditEvent(event, fields) {
+  const parts = [`[audit] ts=${new Date().toISOString()} event=${event}`];
+  for (const [k, v] of Object.entries(fields || {})) {
+    if (v !== undefined && v !== null && v !== '') {
+      parts.push(`${k}=${String(v).replace(/\s+/g, '_')}`);
+    }
+  }
+  console.log(parts.join(' '));
+}
+
+function pruneAuditSessions() {
+  const now = Date.now();
+  for (const [k, v] of auditSessions.entries()) {
+    if (now > v.exp) auditSessions.delete(k);
+  }
+}
 
 function hasRequiredConfig() {
   return Boolean(
@@ -120,6 +142,22 @@ function renderErrorPage(title, message) {
 </html>`;
 }
 
+function buildDiscordAvatarUrl(userJson) {
+  const userId = String(userJson.id || '');
+  if (userJson.avatar) {
+    const ext = String(userJson.avatar).startsWith('a_') ? 'gif' : 'png';
+    return `https://cdn.discordapp.com/avatars/${encodeURIComponent(userId)}/${encodeURIComponent(userJson.avatar)}.${ext}?size=128`;
+  }
+  const discrim = userJson.discriminator;
+  let index = 0;
+  if (discrim && discrim !== '0') {
+    index = Number(discrim) % 5;
+  } else if (/^\d+$/.test(userId)) {
+    index = Number((BigInt(userId) >> 22n) % 6n);
+  }
+  return `https://cdn.discordapp.com/embed/avatars/${index}.png`;
+}
+
 async function checkDiscordGuildRole(userId) {
   const url = `https://discord.com/api/v10/guilds/${encodeURIComponent(DISCORD_GUILD_ID)}/members/${encodeURIComponent(userId)}`;
   const res = await fetch(url, {
@@ -163,11 +201,15 @@ app.get('/auth/discord/login', (req, res) => {
   const port = Number(req.query.port);
 
   if (!state || state.length > 128 || !/^[a-zA-Z0-9_-]+$/.test(state)) {
+    logAuditEvent('login_rejected', { reason: 'invalid_state' });
     return res.status(400).send(renderErrorPage('Invalid Request', 'Missing or invalid CSRF state parameter.'));
   }
   if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    logAuditEvent('login_rejected', { state, reason: 'port_mismatch' });
     return res.status(400).send(renderErrorPage('Invalid Port', 'Loopback callback port must be between 1024 and 65535.'));
   }
+
+  logAuditEvent('login_init', { state, port });
 
   const signedState = signPayload({
     s: state,
@@ -191,15 +233,18 @@ app.get('/auth/discord/callback', async (req, res) => {
     return res.status(500).send(renderErrorPage('Server Misconfigured', 'Auth environment variables are incomplete.'));
   }
 
+  const startedAt = Date.now();
   const code = typeof req.query.code === 'string' ? req.query.code : '';
   const signedState = typeof req.query.state === 'string' ? req.query.state : '';
 
   const statePayload = verifySignedPayload(signedState);
   if (!statePayload || typeof statePayload.s !== 'string' || !Number.isInteger(statePayload.p)) {
+    logAuditEvent('callback_error', { reason: 'expired_or_invalid_state' });
     return res.status(400).send(renderErrorPage('Invalid Session State', 'The login state expired or failed verification. Please retry from STARLIGHT.'));
   }
 
   if (!code) {
+    logAuditEvent('callback_error', { state: statePayload.s, reason: 'missing_code' });
     return res.status(400).send(renderErrorPage('Authorization Cancelled', 'Discord did not return an authorization code.'));
   }
 
@@ -219,12 +264,14 @@ app.get('/auth/discord/callback', async (req, res) => {
     });
 
     if (!tokenRes.ok) {
+      logAuditEvent('callback_error', { state: statePayload.s, reason: 'token_exchange_failed', status: tokenRes.status });
       return res.status(401).send(renderErrorPage('Discord Token Exchange Failed', 'Could not exchange authorization code with Discord.'));
     }
 
     const tokenJson = await tokenRes.json();
     const accessToken = tokenJson.access_token;
     if (!accessToken) {
+      logAuditEvent('callback_error', { state: statePayload.s, reason: 'missing_access_token' });
       return res.status(401).send(renderErrorPage('Discord Token Missing', 'Discord returned no access token.'));
     }
 
@@ -236,31 +283,68 @@ app.get('/auth/discord/callback', async (req, res) => {
     });
 
     if (!userRes.ok) {
+      logAuditEvent('callback_error', { state: statePayload.s, reason: 'profile_fetch_failed', status: userRes.status });
       return res.status(401).send(renderErrorPage('Profile Fetch Failed', 'Could not read your Discord profile.'));
     }
 
     const userJson = await userRes.json();
     const userId = userJson.id;
     const username = userJson.username || userJson.global_name || 'Member';
+    const globalName = userJson.global_name || username;
+    const avatarUrl = buildDiscordAvatarUrl(userJson);
     if (!userId) {
+      logAuditEvent('callback_error', { state: statePayload.s, reason: 'invalid_profile' });
       return res.status(401).send(renderErrorPage('Invalid Profile', 'Discord profile did not include a user ID.'));
     }
 
     const roleCheck = await checkDiscordGuildRole(userId);
     if (!roleCheck.ok) {
+      logAuditEvent('callback_error', {
+        state: statePayload.s,
+        userId,
+        username,
+        reason: 'role_check_failed',
+        status: roleCheck.status,
+      });
       return res.status(roleCheck.status).send(renderErrorPage('Access Denied', roleCheck.reason));
     }
 
+    pruneAuditSessions();
+    const sessionId = crypto.randomBytes(12).toString('hex');
+    const exp = Date.now() + SESSION_TTL_MS;
+    auditSessions.set(sessionId, {
+      state: statePayload.s,
+      userId,
+      username,
+      hwidHash: null,
+      exp,
+    });
+
     const sessionToken = signPayload({
+      jti: sessionId,
+      state: statePayload.s,
       sub: userId,
       user: username,
+      global_name: globalName,
+      avatar_url: avatarUrl,
       iat: Date.now(),
-      exp: Date.now() + SESSION_TTL_MS,
+      exp,
+    });
+
+    logAuditEvent('callback_success', {
+      state: statePayload.s,
+      session_id: sessionId,
+      userId,
+      username,
+      latency_ms: Date.now() - startedAt,
     });
 
     const callbackUrl = new URL(`http://127.0.0.1:${statePayload.p}/callback`);
     callbackUrl.searchParams.set('token', sessionToken);
     callbackUrl.searchParams.set('user', username);
+    callbackUrl.searchParams.set('global_name', globalName);
+    callbackUrl.searchParams.set('avatar_url', avatarUrl);
+    callbackUrl.searchParams.set('session_id', sessionId);
     callbackUrl.searchParams.set('state', statePayload.s);
 
     return res.redirect(callbackUrl.toString());
@@ -272,7 +356,7 @@ app.get('/auth/discord/callback', async (req, res) => {
 
 app.post('/auth/verify', async (req, res) => {
   if (!hasRequiredConfig()) {
-    return res.status(500).json({ ok: false, error: 'server_misconfigured' });
+    return res.status(500).json({ ok: false, valid: false, error: 'server_misconfigured' });
   }
 
   let token = '';
@@ -281,26 +365,63 @@ app.post('/auth/verify', async (req, res) => {
   } else if (typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')) {
     token = req.headers.authorization.slice(7).trim();
   }
+  const hwid = req.body && typeof req.body.hwid === 'string' ? req.body.hwid.trim() : '';
 
   const payload = verifySignedPayload(token);
   if (!payload || typeof payload.sub !== 'string') {
-    return res.status(401).json({ ok: false, error: 'invalid_or_expired_token' });
+    logAuditEvent('verify_failed', { reason: 'invalid_or_expired_token' });
+    return res.status(401).json({ ok: false, valid: false, error: 'invalid_or_expired_token' });
+  }
+
+  if (!hwid || hwid.length < 8) {
+    logAuditEvent('verify_failed', { state: payload.state, session_id: payload.jti, reason: 'missing_hwid' });
+    return res.status(400).json({ ok: false, valid: false, error: 'missing_hwid' });
+  }
+
+  const hwidHash = hashHwid(hwid);
+  if (payload.jti && auditSessions.has(payload.jti)) {
+    const entry = auditSessions.get(payload.jti);
+    if (entry.hwidHash && entry.hwidHash !== hwidHash) {
+      logAuditEvent('verify_failed', { state: payload.state, session_id: payload.jti, reason: 'hwid_mismatch' });
+      return res.status(403).json({ ok: false, valid: false, error: 'hwid_mismatch' });
+    }
+    entry.hwidHash = hwidHash;
   }
 
   try {
     const roleCheck = await checkDiscordGuildRole(payload.sub);
     if (!roleCheck.ok) {
-      return res.status(roleCheck.status).json({ ok: false, error: 'role_revoked_or_missing' });
+      logAuditEvent('verify_failed', {
+        state: payload.state,
+        session_id: payload.jti,
+        userId: payload.sub,
+        reason: 'role_revoked_or_missing',
+      });
+      return res.status(roleCheck.status).json({ ok: false, valid: false, error: 'role_revoked_or_missing' });
     }
-    return res.json({
-      ok: true,
+    const verifiedAt = new Date().toISOString();
+    logAuditEvent('verify_success', {
+      state: payload.state,
+      session_id: payload.jti,
       userId: payload.sub,
       username: payload.user || 'Member',
+    });
+    return res.json({
+      ok: true,
+      valid: true,
+      userId: payload.sub,
+      username: payload.user || 'Member',
+      global_name: payload.global_name || payload.user || 'Member',
+      avatar_url: payload.avatar_url || '',
+      session_id: payload.jti || '',
+      state: payload.state || '',
+      verified_at: verifiedAt,
       exp: payload.exp,
     });
   } catch (err) {
     console.error('[auth/verify] error:', err && err.message ? err.message : err);
-    return res.status(502).json({ ok: false, error: 'discord_verification_unavailable' });
+    logAuditEvent('verify_failed', { state: payload.state, session_id: payload.jti, reason: 'discord_verification_unavailable' });
+    return res.status(502).json({ ok: false, valid: false, error: 'discord_verification_unavailable' });
   }
 });
 
